@@ -57,146 +57,91 @@ PATTERN_COLUMNS: list[str] = [
 
 #: Maps each indicator name → list of (label, column_name) period tuples.
 #: Indicators with no lookback (bop, avgprice, etc.) map to an empty list.
-#:
-#: Each tuple is (display_label, db_column_name).  Where both a legacy
-#: (_period suffix) and a dynamic (_timeperiod suffix) column exist, BOTH
-#: are listed so _build_indicator_details can pick whichever is non-NULL.
-#: The label "timeperiod" is aliased to "period" in _build_indicator_details.
 INDICATOR_PERIOD_MAP: dict[str, list[tuple[str, str]]] = {
-    # ── Overlap / Moving-average ────────────────────────────────────────────
-    "bbands":  [("period",     "bbands_period"),
-                ("timeperiod", "bbands_timeperiod"),
-                ("nbdevup",    "bbands_nbdevup"),
-                ("nbdevdn",    "bbands_nbdevdn")],
-    "dema":    [("period",     "dema_period"),
-                ("timeperiod", "dema_timeperiod")],
-    "ema":     [("period",     "ema_period"),
-                ("timeperiod", "ema_timeperiod")],
-    "ht_trendline": [],
-    "kama":    [("period",     "kama_period"),
-                ("timeperiod", "kama_timeperiod")],
-    "ma":      [("period",     "ma_period"),
-                ("timeperiod", "ma_timeperiod")],
-    "mama":    [],
-    "midpoint": [("period",    "midpoint_period"),
-                 ("timeperiod","midpoint_timeperiod")],
-    "midprice": [("period",    "midprice_period"),
-                 ("timeperiod","midprice_timeperiod")],
-    "sar":     [],
-    "sarext":  [],
-    "sma":     [("period",     "sma_period"),
-                ("timeperiod", "sma_timeperiod")],
-    "t3":      [("period",     "t3_period"),
-                ("timeperiod", "t3_timeperiod")],
-    "tema":    [("period",     "tema_period"),
-                ("timeperiod", "tema_timeperiod")],
-    "trima":   [("period",     "trima_period"),
-                ("timeperiod", "trima_timeperiod")],
-    "wma":     [("period",     "wma_period"),
-                ("timeperiod", "wma_timeperiod")],
-    # ── Momentum ────────────────────────────────────────────────────────────
-    "adx":     [("period",     "adx_period"),
-                ("timeperiod", "adx_timeperiod")],
-    "adxr":    [("period",     "adxr_period"),
-                ("timeperiod", "adxr_timeperiod")],
-    "apo":     [("fast",       "apo_period"),          # legacy stored single period
-                ("fastperiod", "apo_fastperiod"),
-                ("slowperiod", "apo_slowperiod")],
-    "aroon":   [("period",     "aroon_period"),
-                ("timeperiod", "aroon_timeperiod")],
-    "aroonosc":[("period",     "aroonosc_period"),
-                ("timeperiod", "aroonosc_timeperiod")],
-    "bop":     [],
-    "cci":     [("period",     "cci_period"),
-                ("timeperiod", "cci_timeperiod")],
-    "cmo":     [("period",     "cmo_period"),
-                ("timeperiod", "cmo_timeperiod")],
-    "dx":      [("period",     "dx_period"),
-                ("timeperiod", "dx_timeperiod")],
-    "macd":    [("fast",       "macd_fastperiod"),
-                ("slow",       "macd_slowperiod"),
-                ("signal",     "macd_signalperiod")],
-    "macdext": [("fast",       "macdext_fastperiod"),
-                ("slow",       "macdext_slowperiod"),
-                ("signal",     "macdext_signalperiod")],
-    "mfi":     [("period",     "mfi_period"),
-                ("timeperiod", "mfi_timeperiod")],
-    "minus_di":[("period",     "minus_di_period"),
-                ("timeperiod", "minus_di_timeperiod")],
-    "minus_dm":[("period",     "minus_dm_period"),
-                ("timeperiod", "minus_dm_timeperiod")],
-    "mom":     [("period",     "mom_period"),
-                ("timeperiod", "mom_timeperiod")],
-    "plus_di": [("period",     "plus_di_period"),
-                ("timeperiod", "plus_di_timeperiod")],
-    "plus_dm": [("period",     "plus_dm_period"),
-                ("timeperiod", "plus_dm_timeperiod")],
-    "ppo":     [("fast",       "ppo_fastperiod"),
-                ("slow",       "ppo_slowperiod")],
-    "roc":     [("period",     "roc_period"),
-                ("timeperiod", "roc_timeperiod")],
-    "rocp":    [("period",     "rocp_period"),
-                ("timeperiod", "rocp_timeperiod")],
-    "rocr":    [("period",     "rocr_period"),
-                ("timeperiod", "rocr_timeperiod")],
-    "rocr100": [("period",     "rocr100_period"),
-                ("timeperiod", "rocr100_timeperiod")],
-    "rsi":     [("period",     "rsi_period"),
-                ("timeperiod", "rsi_timeperiod")],
-    "stoch":   [("fastk",      "stoch_fastk_period"),
-                ("slowk",      "stoch_slowk_period"),
-                ("slowd",      "stoch_slowd_period")],
-    "stochf":  [("fastk",      "stochf_fastperiod"),   # legacy
-                ("slow",       "stochf_slowperiod"),    # legacy
-                ("fastk_period","stochf_fastk_period"), # dynamic
-                ("fastd_period","stochf_fastd_period")],# dynamic
-    "stochrsi":[("period",      "stochrsi_period"),    # legacy single period
-                ("timeperiod",  "stochrsi_timeperiod"),
-                ("fastk_period","stochrsi_fastk_period"),
-                ("fastd_period","stochrsi_fastd_period")],
-    "trix":    [("period",     "trix_period"),
-                ("timeperiod", "trix_timeperiod")],
-    "willr":   [("period",     "willr_period"),
-                ("timeperiod", "willr_timeperiod")],
-    # ── Volume ──────────────────────────────────────────────────────────────
-    "ad":      [],
-    "adosc":   [("fast",       "adosc_fastperiod"),
-                ("slow",       "adosc_slowperiod")],
-    "obv":     [],
-    # ── Volatility ──────────────────────────────────────────────────────────
-    "atr":     [("period",     "atr_period"),
-                ("timeperiod", "atr_timeperiod")],
-    "natr":    [("period",     "natr_period"),
-                ("timeperiod", "natr_timeperiod")],
-    "trange":  [],
-    # ── Price transform ──────────────────────────────────────────────────────
-    "avgprice": [],
-    "medprice": [],
-    "typprice": [],
-    "wclprice": [],
-    # ── Hilbert transform ────────────────────────────────────────────────────
-    "ht_dcperiod":  [],
-    "ht_dcphase":   [],
-    "ht_phasor":    [],
-    "ht_sine":      [],
-    "ht_trendmode": [],
-    # ── Stat / regression ────────────────────────────────────────────────────
-    "linearreg":           [("period",     "linearreg_period"),
-                            ("timeperiod", "linearreg_timeperiod")],
-    "linearreg_angle":     [("period",     "linearreg_angle_period"),
-                            ("timeperiod", "linearreg_angle_timeperiod")],
-    "linearreg_intercept": [("period",     "linearreg_intercept_period"),
-                            ("timeperiod", "linearreg_intercept_timeperiod")],
-    "linearreg_slope":     [("period",     "linearreg_slope_period"),
-                            ("timeperiod", "linearreg_slope_timeperiod")],
-    "stddev":  [("period",     "stddev_period"),
-                ("timeperiod", "stddev_timeperiod")],
-    "tsf":     [("period",     "tsf_period"),
-                ("timeperiod", "tsf_timeperiod")],
-    "var":     [("period",     "var_period"),
-                ("timeperiod", "var_timeperiod")],
-    # ── Special ──────────────────────────────────────────────────────────────
-    "ultosc":  [],
+    # overlap / MA
+    "bbands":        [("period", "bbands_period")],
+    "dema":          [("period", "dema_period")],
+    "ema":           [("period", "ema_period")],
+    "ht_trendline":  [],
+    "kama":          [("period", "kama_period")],
+    "ma":            [("period", "ma_period")],
+    "mama":          [],
+    "midpoint":      [("period", "midpoint_period")],
+    "midprice":      [("period", "midprice_period")],
+    "sar":           [],
+    "sarext":        [],
+    "sma":           [("period", "sma_period")],
+    "t3":            [("period", "t3_period")],
+    "tema":          [("period", "tema_period")],
+    "trima":         [("period", "trima_period")],
+    "wma":           [("period", "wma_period")],
+    # momentum
+    "adx":           [("period", "adx_period")],
+    "adxr":          [("period", "adxr_period")],
+    "apo":           [("period", "apo_period")],
+    "aroon":         [("period", "aroon_period")],
+    "aroonosc":      [("period", "aroonosc_period")],
+    "bop":           [],
+    "cci":           [("period", "cci_period")],
+    "cmo":           [("period", "cmo_period")],
+    "dx":            [("period", "dx_period")],
+    "macd":          [("fast",   "macd_fastperiod"),
+                      ("slow",   "macd_slowperiod"),
+                      ("signal", "macd_signalperiod")],
+    "macdext":       [("fast",   "macdext_fastperiod"),
+                      ("slow",   "macdext_slowperiod"),
+                      ("signal", "macdext_signalperiod")],
+    "mfi":           [("period", "mfi_period")],
+    "minus_di":      [("period", "minus_di_period")],
+    "minus_dm":      [("period", "minus_dm_period")],
+    "mom":           [("period", "mom_period")],
+    "plus_di":       [("period", "plus_di_period")],
+    "plus_dm":       [("period", "plus_dm_period")],
+    "ppo":           [("fast",   "ppo_fastperiod"),
+                      ("slow",   "ppo_slowperiod")],
+    "roc":           [("period", "roc_period")],
+    "rocp":          [("period", "rocp_period")],
+    "rocr":          [("period", "rocr_period")],
+    "rocr100":       [("period", "rocr100_period")],
+    "rsi":           [("period", "rsi_period")],
+    "stoch":         [("fastk",  "stoch_fastk_period"),
+                      ("slowk",  "stoch_slowk_period"),
+                      ("slowd",  "stoch_slowd_period")],
+    "stochf":        [("fast",   "stochf_fastperiod"),
+                      ("slow",   "stochf_slowperiod")],
+    "stochrsi":      [("period", "stochrsi_period")],
+    "trix":          [("period", "trix_period")],
+    "willr":         [("period", "willr_period")],
+    # volume
+    "ad":            [],
+    "adosc":         [("fast",   "adosc_fastperiod"),
+                      ("slow",   "adosc_slowperiod")],
+    "obv":           [],
+    # volatility
+    "atr":           [("period", "atr_period")],
+    "natr":          [("period", "natr_period")],
+    "trange":        [],
+    # price transform
+    "avgprice":      [],
+    "medprice":      [],
+    "typprice":      [],
+    "wclprice":      [],
+    # Hilbert
+    "ht_dcperiod":   [],
+    "ht_dcphase":    [],
+    "ht_phasor":     [],
+    "ht_sine":       [],
+    "ht_trendmode":  [],
+    # stat / regression
+    "linearreg":           [("period", "linearreg_period")],
+    "linearreg_angle":     [("period", "linearreg_angle_period")],
+    "linearreg_intercept": [("period", "linearreg_intercept_period")],
+    "linearreg_slope":     [("period", "linearreg_slope_period")],
+    "stddev":              [("period", "stddev_period")],
+    "tsf":                 [("period", "tsf_period")],
+    "var":                 [("period", "var_period")],
+    # special
+    "ultosc":        [],
 }
 
 
@@ -223,40 +168,15 @@ def _build_indicator_details(
 
     For each active indicator, look up its period columns from
     INDICATOR_PERIOD_MAP and read the actual values from the ORM row.
-
-    Column-alias merging
-    --------------------
-    Some indicators have two column specs for the same logical parameter —
-    e.g. EMA has ("period", "ema_period") for legacy rows and
-    ("timeperiod", "ema_timeperiod") for rows written by the dynamic path.
-    We collapse these into a single "period" key by picking the first
-    non-None value across all specs that share the same canonical label.
-    ("timeperiod" is treated as an alias for "period".)
+    Returns a mapping of: indicator_name → {param_label: value | None}.
     """
-    # "timeperiod" (TA-Lib native) is displayed as "period" for consistency
-    _LABEL_ALIAS: dict[str, str] = {"timeperiod": "period"}
-
     details: dict[str, dict[str, Optional[int]]] = {}
     for ind in active:
         period_specs = INDICATOR_PERIOD_MAP.get(ind, [])
-
-        # Group column names by canonical label (preserving insertion order)
-        grouped: dict[str, list[str]] = {}
-        for label, col in period_specs:
-            canonical = _LABEL_ALIAS.get(label, label)
-            grouped.setdefault(canonical, []).append(col)
-
         params: dict[str, Optional[int]] = {}
-        for canonical_label, cols in grouped.items():
-            # Use the first column that carries a non-None value on this row
-            value: Optional[int] = None
-            for col in cols:
-                raw = getattr(row, col, None)
-                if raw is not None:
-                    value = int(raw)
-                    break
-            params[canonical_label] = value
-
+        for label, col in period_specs:
+            raw = getattr(row, col, None)
+            params[label] = int(raw) if raw is not None else None
         details[ind] = params
     return details
 
