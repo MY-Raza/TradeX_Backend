@@ -60,6 +60,7 @@ from app.schemas.backtest_schema import (
     PnLPoint,
     WinLossPoint,
 )
+import traceback
 from app.schemas.strategy_generator_schema import (
     CreateStrategyRequest,
     CreateStrategyResponse,
@@ -683,9 +684,13 @@ async def create_strategy(
             detail=str(exc),
         )
     except Exception as exc:
+        traceback.print_exc()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Strategy generation failed: {exc}",
+            detail={
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        },
         )
 
     # ── Persist ledger to backtest_runs (identical to POST /backtest/run) ─
