@@ -2,8 +2,6 @@
 TradeX – AI Orchestration Service  (v4 – Dynamic Signal Architecture)
 ======================================================================
 
-WHAT CHANGED vs v3 (and WHY)
-------------------------------
 
 DYNAMIC SIGNAL INTEGRATION (v4)
 ---------------------------------
