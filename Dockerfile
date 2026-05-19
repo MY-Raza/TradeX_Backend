@@ -8,7 +8,6 @@ RUN apt-get update && apt-get install -y \
     socat \
     && rm -rf /var/lib/apt/lists/*
 
-# NOW install Tailscale (curl is available)
 RUN curl -fsSL https://tailscale.com/install.sh | sh
 
 WORKDIR /app
