@@ -13,7 +13,11 @@ RUN curl -fsSL https://tailscale.com/install.sh | sh
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --upgrade pip setuptools wheel
+
+RUN pip cache purge || true
+
+RUN pip install --no-cache-dir --force-reinstall -r requirements.txt
 
 COPY . .
 
