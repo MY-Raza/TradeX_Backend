@@ -17,7 +17,8 @@ GROQ_MODEL     – optional; defaults to "llama-3.3-70b-versatile"
 
 TOKEN OPTIMISATION CHANGES (vs original)
 -----------------------------------------
-1. SYSTEM_PROMPT reduced from ~250 tokens → ~130 tokens (includes strategy-gen rules).
+1. SYSTEM_PROMPT reduced from ~250 tokens → ~145 tokens (includes dynamic
+   signal routing rules added in v4).
 2. ``max_tokens`` default lowered from 4 096 → 1 024.
    Groq counts *requested* output tokens against the TPM limit even when the
    actual reply is short.  1 024 is sufficient for trading Q&A; caller can
@@ -32,6 +33,20 @@ STRATEGY GENERATOR ADDITION (v3)
 - Added ``compare_strategies`` tool – runs create_strategy N times and compares.
 - SYSTEM_PROMPT updated with routing rules for strategy generation.
 - No existing tools were changed.
+
+DYNAMIC SIGNAL ARCHITECTURE UPDATE (v4)
+-----------------------------------------
+- ``create_strategy`` tool schema extended with three optional fields:
+    * ``indicators``   – explicit list of TA-Lib indicator names
+    * ``patterns``     – explicit list of CDL pattern names
+    * ``window_config``– per-indicator parameter overrides
+  When all three are omitted the service falls back to legacy randomised
+  selection (full backward compatibility preserved).
+- ``compare_strategies`` tool schema extended with the same three optional
+  fields so the AI can drive dynamic signal selection for batch comparisons.
+- SYSTEM_PROMPT rules 8–12 updated to teach the model when and how to use
+  the new fields.
+- No existing tool, helper function, or field has been removed.
 """
 
 from __future__ import annotations
@@ -69,6 +84,64 @@ client = AsyncOpenAI(
 )
 
 _MODEL_NAME: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+
+# ===========================================================================
+# Shared dynamic signal parameter schema block
+#
+# WHY A SHARED BLOCK:
+# Both ``create_strategy`` and ``compare_strategies`` accept the same three
+# optional dynamic-signal fields (indicators, patterns, window_config).
+# Defining them once here keeps the tool declarations DRY and ensures both
+# tools stay in sync if the schema ever changes.
+#
+# USAGE IN TOOL DECLARATIONS:
+#   "properties": {
+#       ...existing fields...,
+#       **_DYNAMIC_SIGNAL_PROPERTIES,
+#   }
+# ===========================================================================
+
+_DYNAMIC_SIGNAL_PROPERTIES: dict[str, Any] = {
+    "indicators": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Optional. Explicit list of TA-Lib indicator names to activate, "
+            "e.g. [\"EMA\", \"RSI\", \"MACD\"]. "
+            "When provided, overrides legacy random indicator selection. "
+            "Names are case-insensitive. "
+            "Omit to use legacy randomised selection."
+        ),
+    },
+    "patterns": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Optional. Explicit list of TA-Lib CDL pattern names, "
+            "e.g. [\"CDLHAMMER\", \"CDLENGULFING\"]. "
+            "Can be combined with indicators or used alone. "
+            "Names are case-insensitive. "
+            "Omit to skip candlestick pattern signals."
+        ),
+    },
+    "window_config": {
+        "type": "object",
+        "description": (
+            "Optional. Per-indicator parameter overrides. "
+            "Keys are indicator/pattern names (case-insensitive). "
+            "Values are objects of parameter name → positive number. "
+            "Example: {\"RSI\": {\"period\": 21}, "
+            "\"MACD\": {\"fastperiod\": 8, \"slowperiod\": 21, \"signalperiod\": 9}}. "
+            "Unrecognised keys are silently ignored. "
+            "Omit to use default indicator parameters."
+        ),
+        "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"type": "number"},
+        },
+    },
+}
 
 
 # ===========================================================================
@@ -279,7 +352,7 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
     },
 
     # =======================================================================
-    # STRATEGY GENERATOR TOOLS  (new in v3)
+    # STRATEGY GENERATOR TOOLS  (v3: added; v4: extended with dynamic fields)
     # =======================================================================
     # WHY TWO TOOLS?
     # - create_strategy   → single strategy; returns full CreateStrategyResponse.
@@ -287,6 +360,12 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
     #   win_rate / total_pnl_pct.  Implemented at the service layer, not in the
     #   model, so the AI never has to chain N tool calls manually for a
     #   "generate 3 strategies and compare" prompt.
+    #
+    # v4 DYNAMIC SIGNAL FIELDS (both tools):
+    # - indicators, patterns, window_config are all optional.
+    # - When all three are absent → legacy randomised path (backward compat).
+    # - When any of the first two is present → dynamic path.
+    # - _DYNAMIC_SIGNAL_PROPERTIES is merged in to keep declarations DRY.
     # =======================================================================
 
     # ── Create / generate one strategy ────────────────────────────────────
@@ -295,16 +374,20 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "create_strategy",
             "description": (
-                "Generate a new randomised trading strategy, run a full backtest, "
+                "Generate a new trading strategy, run a full backtest, "
                 "save signals + metadata to the database, and return backtest results. "
                 "Call when user asks to 'create', 'generate', or 'build' a strategy. "
                 "Required: name, symbol, exchange, timeframe. "
                 "Defaults: starting_balance=1000, take_profit=3.0, stop_loss=1.0, "
-                "fee=0.05, leverage=1.0, slippage=0.0."
+                "fee=0.05, leverage=1.0, slippage=0.0. "
+                "Optional: indicators (list of TA-Lib names), patterns (list of CDL names), "
+                "window_config (per-indicator parameter overrides). "
+                "Omit indicators/patterns to use legacy randomised selection."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
+                    # ── Required core fields ──────────────────────────────
                     "name": {
                         "type": "string",
                         "description": (
@@ -325,6 +408,7 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Candle timeframe: '1h' | '15m' | '5m'.",
                     },
+                    # ── Optional backtest window ──────────────────────────
                     "start_date": {
                         "type": "string",
                         "description": "Start of backtest window, ISO format e.g. '2024-01-01'. Optional.",
@@ -333,6 +417,7 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "End of backtest window, ISO format e.g. '2024-12-31'. Optional.",
                     },
+                    # ── Optional backtest parameters ──────────────────────
                     "starting_balance": {
                         "type": "number",
                         "description": "Initial capital in USD. Default 1000.",
@@ -357,6 +442,8 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
                         "type": "number",
                         "description": "Assumed slippage as %. Default 0.0.",
                     },
+                    # ── Dynamic signal fields (v4 addition) ───────────────
+                    **_DYNAMIC_SIGNAL_PROPERTIES,
                 },
                 "required": ["name", "symbol", "exchange", "timeframe"],
             },
@@ -369,10 +456,12 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "compare_strategies",
             "description": (
-                "Generate multiple randomised strategies and rank them by performance. "
+                "Generate multiple strategies and rank them by performance. "
                 "Call when user asks to 'compare', 'generate N strategies', or 'find the best' "
                 "from a fresh generation. count must be 2–5 (default 3). "
-                "Uses the same parameters as create_strategy for each run."
+                "Uses the same parameters as create_strategy for each run. "
+                "Optional: indicators/patterns/window_config to use dynamic signal selection "
+                "for all generated strategies; omit for legacy randomised selection."
             ),
             "parameters": {
                 "type": "object",
@@ -408,6 +497,8 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
                     "fee": {"type": "number", "description": "Fee %. Default 0.05."},
                     "leverage": {"type": "number", "description": "Multiplier. Default 1.0."},
                     "slippage": {"type": "number", "description": "Slippage %. Default 0.0."},
+                    # ── Dynamic signal fields (v4 addition) ───────────────
+                    **_DYNAMIC_SIGNAL_PROPERTIES,
                 },
                 "required": ["symbol", "exchange", "timeframe"],
             },
@@ -419,13 +510,15 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
 # ===========================================================================
 # System prompt
 #
-# TOKEN OPTIMISATION: ~130 tokens (was ~110 without strategy-gen rules).
-# Added 3 new rules for strategy generation routing without adding bloat.
+# TOKEN OPTIMISATION: ~145 tokens (was ~130 without dynamic-signal rules).
+# Added rules 11–12 for dynamic signal routing without adding significant
+# bloat.
 #
-# WHY: Rules 8–10 tell the model exactly when to use create_strategy vs
-# compare_strategies, what defaults to apply for "aggressive"/"scalping"
-# profiles, and how to present generation results.  Without these rules the
-# model would under-use or misuse the new tools.
+# WHY RULES 11–12:
+# Without these the model would never populate indicators/patterns even
+# when the user explicitly names specific indicators.  Rule 11 teaches it
+# when to supply dynamic fields.  Rule 12 gives concrete examples so the
+# model can construct valid window_config payloads.
 # ===========================================================================
 
 SYSTEM_PROMPT: str = (
@@ -439,7 +532,7 @@ SYSTEM_PROMPT: str = (
     "5. Be concise: lead with numbers, then explain.\n"
     "6. Never fabricate data. Report tool errors clearly.\n"
     "7. Format numbers: 2 decimal places, % on rates.\n"
-    # ── Strategy generator rules (added v3) ──────────────────────────────
+    # ── Strategy generator rules (v3) ───────────────────────────────────
     "8. For 'create/generate/build a strategy': call create_strategy. "
     "Infer symbol from coin mention (e.g. 'BTC' → symbol='btc'). "
     "If no timeframe given, default '1h'.\n"
@@ -451,7 +544,18 @@ SYSTEM_PROMPT: str = (
     "After results, rank by win_rate then total_pnl_pct and recommend the top one.\n"
     "11. After create_strategy or compare_strategies: always explain "
     "win rate, PnL %, trade count, and risk/reward ratio (TP/SL). "
-    "Mention the saved strategy_id so the user can reference it later."
+    "Mention the saved strategy_id so the user can reference it later.\n"
+    # ── Dynamic signal routing rules (v4 addition) ───────────────────────
+    "12. When the user names specific indicators (e.g. 'use EMA and RSI') or "
+    "patterns (e.g. 'use hammer and engulfing candles'), populate the "
+    "'indicators' and/or 'patterns' fields of create_strategy or compare_strategies "
+    "with the corresponding TA-Lib names (e.g. ['EMA','RSI'], ['CDLHAMMER','CDLENGULFING']). "
+    "Omit these fields when the user does not specify indicators – legacy random selection runs.\n"
+    "13. For per-indicator parameter customisation (e.g. 'RSI with period 21', "
+    "'MACD fast=8 slow=21'), populate window_config with the indicator name as key "
+    "and parameters as a nested object, e.g. "
+    "{\"RSI\": {\"period\": 21}, \"MACD\": {\"fastperiod\": 8, \"slowperiod\": 21, \"signalperiod\": 9}}. "
+    "Only include window_config entries for indicators the user explicitly customises."
 )
 
 

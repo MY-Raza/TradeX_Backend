@@ -1,59 +1,50 @@
 """
-TradeX – AI Orchestration Service  (v3 – Strategy Generator Integration)
-=========================================================================
+TradeX – AI Orchestration Service  (v4 – Dynamic Signal Architecture)
+======================================================================
 
-WHAT CHANGED vs v2 (and WHY)
+WHAT CHANGED vs v3 (and WHY)
 ------------------------------
 
-STRATEGY GENERATOR INTEGRATION
---------------------------------
-v3 makes strategy generation a first-class AI tool. Two new tools are wired
-into _dispatch_tool():
+DYNAMIC SIGNAL INTEGRATION (v4)
+---------------------------------
+The strategy generator now supports explicit indicator/pattern selection via
+``run_custom_signals_with_voting``.  The AI layer must be able to pass these
+fields through when the user specifies indicators or patterns.
 
-  create_strategy
-    Delegates directly to strategy_generator_service.create_strategy().
-    Accepts the same parameters as POST /strategy-generator/create so the AI
-    can pass any combination of (name, symbol, exchange, timeframe, TP, SL,
-    leverage, fee, slippage, start/end dates).
+Three targeted changes were made – everything else is IDENTICAL to v3:
 
-  compare_strategies
-    A higher-level tool that loops create_strategy N times (2–5) and returns
-    a ranked summary.  Implemented here (not in strategy_generator_service) so
-    the AI never has to chain N parallel tool calls manually.  Results are
-    deduplicated and sorted by win_rate descending, then total_pnl_pct.
+1. ``_build_create_strategy_request`` (helper, ~10 lines added)
+   Extended to extract ``indicators``, ``patterns``, and ``window_config``
+   from AI tool-call arguments and pass them into ``CreateStrategyRequest``.
+   When the AI omits all three fields, the request falls through to legacy
+   randomised selection unchanged (``use_dynamic_signals`` returns False).
 
-COMPRESSION EXTENSION
-----------------------
-Both new tools return large payloads (ledger + PnL + win-loss arrays).
-compress_tool_result() already handles "ledger", "pnl_data", and "win_loss_data"
-via _HEAVY_ARRAY_KEYS in token_budget.py.  We add those keys to the existing
-_HEAVY_ARRAY_KEYS frozenset (see token_budget.py patch note).  No new
-compression logic needed in ai_service.py itself.
+2. ``_run_compare_strategies`` (helper, ~8 lines added)
+   Extended to propagate the same three fields so every generated strategy in
+   a batch comparison uses the same dynamic signal config.  The fields default
+   to None when absent so legacy behaviour is fully preserved.
 
-_result_summary() is extended with cases for create_strategy and
-compare_strategies so the orchestration log and ToolExecution.result_summary
-are meaningful.
+3. ``_result_summary`` (for create_strategy, ~6 lines added)
+   Extended to include indicators_used and patterns_used counts in the
+   human-readable summary log line, so operators can tell at a glance whether
+   a strategy was generated via legacy or dynamic path.
+
+4. ``_validate_dynamic_signal_args`` (new private helper, ~30 lines)
+   Lightweight structural validation of the raw AI-supplied dynamic signal
+   args BEFORE building CreateStrategyRequest.  Catches obvious malformed
+   payloads (wrong types) early so the error surfaces from the AI layer with
+   a clear message rather than from a Pydantic ValidationError deep in the
+   service layer.  The actual registry-level validation (unknown indicator
+   names, unknown pattern names, window_config semantic rules) still happens
+   in strategy_signal_validator.validate_signal_config, which is authoritative.
 
 NO BREAKING CHANGES
 --------------------
 - All existing tool dispatch paths are UNCHANGED.
-- All schema types are unchanged (CreateStrategyResponse added to AIChatResponse.data).
+- All schema types are unchanged.
 - GET /ai/history and DELETE /ai/history work identically.
-- AIChatResponse structure is unchanged.
-- Token budget / compression / retry logic is unchanged.
-
-TIMEOUT PROTECTION
--------------------
-create_strategy runs OHLCV load + signals + backtest in asyncio.to_thread.
-For compare_strategies we run each strategy sequentially (not in parallel)
-to avoid saturating the thread-pool and to stay within DB connection limits.
-Each individual create_strategy call already has internal error handling;
-compare_strategies wraps each call in try/except and records partial failures.
-
-STRUCTURED LOGGING
--------------------
-All new code paths use logger.info / logger.warning with structured key=value
-fields consistent with the existing service logging style.
+- Token budget / compression / retry / session logic is unchanged.
+- Backward compatibility: omitting indicators/patterns → legacy path runs.
 """
 
 from __future__ import annotations
@@ -87,27 +78,23 @@ from app.services import (
     model_service,
     sentiment_service,
     strategy_service,
-    # v3: import the strategy generator service so we can call it from
-    # _dispatch_tool() without touching its internal business logic.
     strategy_generator_service,
 )
 from app.schemas.backtest_schema import BacktestRunRequest
 from app.schemas.sentiment_schema import SentimentRunRequest
-# v3: import the request schema for strategy generation
 from app.schemas.strategy_generator_schema import (
     CreateStrategyRequest,
     CreateStrategyResponse,
 )
 
-# v2: import updated token-budget utilities
 from app.models.token_budget import (
     TOKEN_BUDGET,
     SOFT_COMPRESSION_THRESHOLD,
     EMERGENCY_TOKEN_BUDGET,
     build_summary_message,
     compress_tool_result,
-    compress_session,          # NEW in v2 – proactive session compression
-    emergency_compress,        # NEW in v2 – last-resort compression for retries
+    compress_session,
+    emergency_compress,
     estimate_messages_tokens,
     trim_history,
 )
@@ -124,41 +111,16 @@ logger = logging.getLogger("tradex.ai.service")
 
 MAX_TOOL_ROUNDS: int = 5
 _GROQ_TIMEOUT: float = 60.0
-
-# Hard cap on stored messages (memory guard even for very short messages).
 _MAX_HISTORY_MESSAGES: int = 40
-
-# Max output tokens per Groq call.
-# Groq counts requested output tokens against the TPM limit even when the
-# actual reply is short.  1024 is sufficient for trading Q&A.
 _DEFAULT_MAX_OUTPUT_TOKENS: int = 1_024
-
-# HTTP error codes Groq uses for payload-too-large.
 _GROQ_PAYLOAD_TOO_LARGE_CODES: frozenset[int] = frozenset({413, 400})
-
-# Maximum number of 413-retry attempts before giving up gracefully.
 _MAX_RETRIES: int = 3
-
-# v3: Safety cap on the number of strategies compare_strategies will generate.
-# Prevents abuse / accidental long-running requests.
 _MAX_COMPARE_COUNT: int = 5
-
-# v3: Per-strategy timeout guard for compare_strategies (seconds).
-# Each create_strategy call involves OHLCV load + backtest; 120 s is generous.
 _STRATEGY_GEN_TIMEOUT: float = 120.0
 
 
 # ---------------------------------------------------------------------------
-# DUAL STORE ARCHITECTURE (NEW in v2)
-#
-# _SESSION_STORE: OpenAI-format messages used for Groq API calls.
-#   – Automatically compressed by compress_session() on every write.
-#   – May have old turns replaced by compact summaries.
-#   – NEVER exposed directly to the user.
-#
-# _HISTORY_STORE: ChatMessage list used for GET /ai/history.
-#   – Append-only; never compressed or mutated.
-#   – Always shows the user their full conversation.
+# DUAL STORE ARCHITECTURE (unchanged from v3)
 # ---------------------------------------------------------------------------
 
 _SESSION_STORE: dict[str, list[dict[str, Any]]] = {}
@@ -166,14 +128,13 @@ _HISTORY_STORE: dict[str, list[ChatMessage]] = {}
 
 
 # ===========================================================================
-# Session helpers
+# Session helpers (unchanged from v3)
 # ===========================================================================
 
 def _get_or_create_session(session_id: Optional[str]) -> str:
     """Return existing session id or create fresh stores for a new one."""
     if not session_id or session_id not in _SESSION_STORE:
         sid = session_id or str(uuid.uuid4())
-        # Initialise both stores for this session
         _SESSION_STORE[sid] = [{"role": "system", "content": SYSTEM_PROMPT}]
         _HISTORY_STORE[sid] = []
         logger.info("_get_or_create_session | new session created | sid=%s", sid)
@@ -185,22 +146,16 @@ def _append_message(session_id: str, message: dict[str, Any]) -> None:
     """
     Append one OpenAI-format message to the session's API history.
 
-    Post-append housekeeping (NEW in v2):
+    Post-append housekeeping:
     1. Hard message-count cap (_MAX_HISTORY_MESSAGES) – drops oldest non-system.
     2. compress_session() – proactively summarises if token count is over
-       SOFT_COMPRESSION_THRESHOLD.  This keeps _SESSION_STORE lean between
-       requests, which was the key missing piece in v1.
-
-    Only the API-facing _SESSION_STORE is modified here.
-    User-visible history (_HISTORY_STORE) is updated separately in
-    process_chat() so we can filter to text-only turns.
+       SOFT_COMPRESSION_THRESHOLD.
     """
     history = _SESSION_STORE.setdefault(
         session_id, [{"role": "system", "content": SYSTEM_PROMPT}]
     )
     history.append(message)
 
-    # Hard message-count guard (memory safety)
     if len(history) > _MAX_HISTORY_MESSAGES:
         _SESSION_STORE[session_id] = [history[0]] + history[-(_MAX_HISTORY_MESSAGES - 1):]
         logger.debug(
@@ -208,16 +163,12 @@ def _append_message(session_id: str, message: dict[str, Any]) -> None:
             _MAX_HISTORY_MESSAGES,
         )
 
-    # ── KEY FIX (v2): proactive compression on every write ─────────────────
-    # In v1 this was missing.  The session store could grow indefinitely
-    # between requests, causing repeated 413s even after retry logic was added.
     compress_session(
         session_store=_SESSION_STORE,
         session_id=session_id,
         budget=SOFT_COMPRESSION_THRESHOLD,
     )
 
-    # Log current token usage for observability
     current_tokens = estimate_messages_tokens(_SESSION_STORE.get(session_id, []))
     logger.debug(
         "_append_message | session=%s | stored_msgs=%d | stored_tokens≈%d",
@@ -228,10 +179,7 @@ def _append_message(session_id: str, message: dict[str, Any]) -> None:
 
 
 def _append_to_history(session_id: str, role: str, content: str) -> None:
-    """
-    Append a user or assistant text turn to the user-visible _HISTORY_STORE.
-    Tool messages are never added here (they are internal implementation detail).
-    """
+    """Append a user or assistant text turn to the user-visible _HISTORY_STORE."""
     if role not in ("user", "assistant"):
         return
     ts = datetime.now(timezone.utc).isoformat()
@@ -246,13 +194,7 @@ def _append_to_history(session_id: str, role: str, content: str) -> None:
 
 
 def get_session_messages(session_id: str) -> list[ChatMessage]:
-    """
-    Return user-visible conversation history for GET /ai/history.
-
-    v2 CHANGE: reads from _HISTORY_STORE (never compressed) instead of
-    filtering _SESSION_STORE.  This means the user always sees the full
-    conversation even when the API context has been summarised.
-    """
+    """Return user-visible conversation history for GET /ai/history."""
     return list(_HISTORY_STORE.get(session_id, []))
 
 
@@ -265,7 +207,7 @@ def delete_session(session_id: str) -> bool:
 
 
 # ===========================================================================
-# Token-aware Groq call with multi-stage 413 retry logic (v2, unchanged in v3)
+# Token-aware Groq call with multi-stage 413 retry logic (unchanged from v3)
 # ===========================================================================
 
 async def _call_groq_with_budget(
@@ -276,26 +218,10 @@ async def _call_groq_with_budget(
     """
     Token-aware wrapper around call_groq() with multi-stage fallback.
 
-    v1 had ONE retry that could still fail and raise HTTP 503.
-    v2 has THREE progressive retries that compress more aggressively each time,
-    and a final graceful fallback instead of a user-visible error.
-
     Stage 0 – Pre-flight trim
-      Trim if estimated tokens > TOKEN_BUDGET before the first attempt.
-
     Stage 1 – First attempt
-      Call Groq normally.  Usually succeeds because compress_session() has
-      already kept the session lean.
-
     Stage 2 – On 413: emergency compress + retry (up to _MAX_RETRIES times)
-      Each retry reduces the payload further via emergency_compress().
-      The compressed payload is written back to _SESSION_STORE so the session
-      benefits for future turns too.
-
-    Stage 3 – Graceful final fallback
-      If all retries fail (edge case: system prompt alone is over budget),
-      return a synthetic "I need to reset my context" response.  The session
-      is soft-reset so the user can keep talking without manual intervention.
+    Stage 3 – Graceful final fallback (soft-reset + sentinel)
     """
 
     # ── Stage 0: pre-flight trim ───────────────────────────────────────────
@@ -310,7 +236,6 @@ async def _call_groq_with_budget(
             "_call_groq_with_budget | over budget pre-flight – trimming",
         )
         messages = trim_history(messages, budget=TOKEN_BUDGET)
-        # Write the trimmed version back so the store stays lean
         _SESSION_STORE[session_id] = messages
         estimated = estimate_messages_tokens(messages)
         logger.info(
@@ -336,7 +261,6 @@ async def _call_groq_with_budget(
 
     except Exception as exc:
         if not _is_413(exc):
-            # Non-413 error – raise immediately, not a token problem
             logger.error(
                 "_call_groq_with_budget | session=%s | Groq error: %s",
                 session_id, exc,
@@ -354,11 +278,9 @@ async def _call_groq_with_budget(
 
         current_messages = messages
         for attempt in range(1, _MAX_RETRIES + 1):
-            # Shrink budget by 20% each retry to ensure we make progress
             retry_budget = int(EMERGENCY_TOKEN_BUDGET * (1 - 0.2 * (attempt - 1)))
-            retry_budget = max(retry_budget, 2000)  # absolute floor
+            retry_budget = max(retry_budget, 2000)
 
-            # emergency_compress() returns a minimal but valid messages list
             retry_messages = emergency_compress(current_messages, budget=retry_budget)
 
             retry_tokens = estimate_messages_tokens(retry_messages)
@@ -367,7 +289,6 @@ async def _call_groq_with_budget(
                 attempt, _MAX_RETRIES, retry_budget, retry_tokens, len(retry_messages),
             )
 
-            # Write back to session store so future turns start lean
             _SESSION_STORE[session_id] = retry_messages
 
             try:
@@ -398,24 +319,20 @@ async def _call_groq_with_budget(
                         "– compressing further",
                         session_id, attempt,
                     )
-                    current_messages = retry_messages  # feed into next iteration
+                    current_messages = retry_messages
                     continue
-                # Non-413 error on retry – propagate
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=f"Groq API error on retry: {retry_exc}",
                 )
 
         # ── Stage 3: graceful final fallback ───────────────────────────────
-        # All retries exhausted.  Instead of HTTP 503, soft-reset the context
-        # and return a synthetic response.  The user can keep chatting normally.
         logger.error(
             "_call_groq_with_budget | session=%s | all %d retries exhausted – "
             "soft-resetting context and returning fallback response",
             session_id, _MAX_RETRIES,
         )
         _soft_reset_session(session_id)
-        # Return a sentinel that process_chat() will convert to a user-friendly reply
         return _FALLBACK_SENTINEL
 
 
@@ -430,10 +347,6 @@ def _is_413(exc: Exception) -> bool:
     )
 
 
-# Sentinel object returned by _call_groq_with_budget on graceful fallback.
-# process_chat() checks for this and returns a friendly message instead of
-# crashing.  Using a dedicated sentinel avoids isinstance() checks on the
-# ChatCompletion return type.
 _FALLBACK_SENTINEL = object()
 
 _FALLBACK_REPLY = (
@@ -444,16 +357,7 @@ _FALLBACK_REPLY = (
 
 
 def _soft_reset_session(session_id: str) -> None:
-    """
-    Soft-reset a session's API context to the minimum viable state.
-
-    The user-visible _HISTORY_STORE is LEFT INTACT so the user still sees
-    their full conversation in the chat UI.  Only the internal _SESSION_STORE
-    (used for Groq API calls) is reset to [system_prompt].
-
-    This is called as a last resort after all retries are exhausted.  The next
-    user message will start a fresh context window.
-    """
+    """Soft-reset a session's API context to the minimum viable state."""
     logger.warning(
         "_soft_reset_session | session=%s | resetting API context to system prompt only",
         session_id,
@@ -462,16 +366,142 @@ def _soft_reset_session(session_id: str) -> None:
 
 
 # ===========================================================================
-# v3: Strategy Generator helpers
+# v4: Dynamic signal argument validation helper (NEW)
+# ===========================================================================
+
+def _validate_dynamic_signal_args(args: dict[str, Any]) -> None:
+    """
+    Lightweight structural validation of the dynamic signal fields in AI
+    tool-call arguments, performed BEFORE building CreateStrategyRequest.
+
+    WHY THIS EXISTS:
+    The AI model can emit malformed JSON for complex nested fields like
+    window_config (e.g. a string instead of an object, or a list of numbers
+    instead of a dict).  Pydantic will catch these as ValidationError, but the
+    error message would surface from deep inside strategy_generator_service
+    without context.  Catching obvious structural problems here lets us emit
+    a clear HTTPException from the AI dispatch layer with a user-friendly
+    message.
+
+    WHAT THIS DOES NOT DO:
+    This does NOT validate indicator names against the registry (unknown
+    names like "INVALID_IND"), pattern names, or window_config semantic rules
+    (e.g. non-positive numbers).  Those checks are the responsibility of
+    strategy_signal_validator.validate_signal_config which is called later
+    inside the service layer and is the authoritative source of truth.
+
+    Raises
+    ------
+    HTTPException (400) on any structural violation detected.
+    """
+    indicators = args.get("indicators")
+    patterns   = args.get("patterns")
+    window_config = args.get("window_config")
+
+    # indicators must be list[str] if present
+    if indicators is not None:
+        if not isinstance(indicators, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"create_strategy: 'indicators' must be a list of strings, "
+                    f"got {type(indicators).__name__}."
+                ),
+            )
+        for item in indicators:
+            if not isinstance(item, str):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"create_strategy: every entry in 'indicators' must be a string, "
+                        f"got {type(item).__name__} ({item!r})."
+                    ),
+                )
+
+    # patterns must be list[str] if present
+    if patterns is not None:
+        if not isinstance(patterns, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"create_strategy: 'patterns' must be a list of strings, "
+                    f"got {type(patterns).__name__}."
+                ),
+            )
+        for item in patterns:
+            if not isinstance(item, str):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"create_strategy: every entry in 'patterns' must be a string, "
+                        f"got {type(item).__name__} ({item!r})."
+                    ),
+                )
+
+    # window_config must be dict[str, dict] if present
+    if window_config is not None:
+        if not isinstance(window_config, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"create_strategy: 'window_config' must be an object, "
+                    f"got {type(window_config).__name__}."
+                ),
+            )
+        for key, val in window_config.items():
+            if not isinstance(key, str):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"create_strategy: 'window_config' keys must be strings, "
+                        f"got {type(key).__name__} ({key!r})."
+                    ),
+                )
+            if not isinstance(val, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"create_strategy: window_config['{key}'] must be an object of "
+                        f"parameter overrides, got {type(val).__name__}."
+                    ),
+                )
+
+    # Guard: if dynamic mode is triggered, at least one of indicators/patterns
+    # must be a non-empty list (an empty indicators=[]+empty patterns=[] list
+    # is explicitly rejected by validate_signal_config too, but catching it
+    # here gives a clearer AI-level message).
+    if (indicators is not None or patterns is not None):
+        has_indicators = isinstance(indicators, list) and len(indicators) > 0
+        has_patterns   = isinstance(patterns,   list) and len(patterns)   > 0
+        if not has_indicators and not has_patterns:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "create_strategy: when using dynamic signal mode, at least one "
+                    "of 'indicators' or 'patterns' must be a non-empty list. "
+                    "Omit both fields to use legacy randomised selection instead."
+                ),
+            )
+
+
+# ===========================================================================
+# v3+v4: Strategy Generator helpers
 # ===========================================================================
 
 def _build_create_strategy_request(args: dict[str, Any]) -> CreateStrategyRequest:
     """
     Build a CreateStrategyRequest from AI tool call arguments.
 
+    v4 CHANGES vs v3:
+    - Extracts ``indicators``, ``patterns``, and ``window_config`` from args
+      and passes them to CreateStrategyRequest.
+    - When all three are absent (None), the request's ``use_dynamic_signals``
+      property returns False and the legacy randomised path runs unchanged.
+    - Structural validation via ``_validate_dynamic_signal_args`` is called
+      before this function by ``_dispatch_tool`` so args are already clean here.
+
     WHY A SEPARATE HELPER: Keeps _dispatch_tool() readable and makes it easy
-    to add validation / default-filling in one place.  Also ensures every
-    optional field has a sensible default even when the AI omits it.
+    to add validation / default-filling in one place.
     """
     return CreateStrategyRequest(
         name=args["name"],
@@ -486,6 +516,10 @@ def _build_create_strategy_request(args: dict[str, Any]) -> CreateStrategyReques
         fee=float(args.get("fee", 0.05)),
         leverage=float(args.get("leverage", 1.0)),
         slippage=float(args.get("slippage", 0.0)),
+        # ── v4: dynamic signal fields (None → legacy path) ────────────────
+        indicators=args.get("indicators"),       # list[str] | None
+        patterns=args.get("patterns"),           # list[str] | None
+        window_config=args.get("window_config"), # dict | None
     )
 
 
@@ -496,31 +530,42 @@ async def _run_compare_strategies(
     """
     Generate `count` strategies sequentially and return a ranked comparison dict.
 
-    WHY SEQUENTIAL (not asyncio.gather):
-    - Each strategy runs OHLCV load + backtest in asyncio.to_thread.
-    - Parallel execution would saturate the thread-pool and could exhaust DB
-      connections under load.
-    - Sequential is safer and still completes in reasonable time (30–90 s for 3).
+    v4 CHANGES vs v3:
+    - Propagates ``indicators``, ``patterns``, and ``window_config`` from args
+      to every CreateStrategyRequest in the batch so the entire comparison uses
+      the same dynamic signal config.
+    - When those fields are absent the requests fall through to legacy
+      randomised selection unchanged.
 
-    WHY THIS RETURNS A PLAIN DICT (not CreateStrategyResponse):
-    - The AI tool result must be a single JSON-serialisable object.
-    - A list of CreateStrategyResponse plus a ranked summary is more useful
-      to the AI than a raw list.
-    - The UI receives the full structured dict via AIChatResponse.data.
+    WHY SEQUENTIAL (not asyncio.gather):
+    Each strategy runs OHLCV load + backtest in asyncio.to_thread.
+    Parallel execution would saturate the thread-pool and could exhaust DB
+    connections under load.
+
+    WHY PLAIN DICT RETURN:
+    The AI tool result must be a single JSON-serialisable object.
+    A ranked summary dict is more useful to the AI than a raw list.
     """
-    count = max(2, min(int(args.get("count", 3)), _MAX_COMPARE_COUNT))
+    count     = max(2, min(int(args.get("count", 3)), _MAX_COMPARE_COUNT))
     base_name = args.get("base_name", "Generated Strategy")
-    symbol = args["symbol"].lower()
-    exchange = args["exchange"].lower()
+    symbol    = args["symbol"].lower()
+    exchange  = args["exchange"].lower()
     timeframe = args["timeframe"].lower()
 
+    # v4: pass through dynamic signal config (None when not supplied)
+    indicators    = args.get("indicators")
+    patterns      = args.get("patterns")
+    window_config = args.get("window_config")
+
     logger.info(
-        "_run_compare_strategies | count=%d | symbol=%s | exchange=%s | timeframe=%s",
+        "_run_compare_strategies | count=%d | symbol=%s | exchange=%s | timeframe=%s "
+        "| dynamic=%s",
         count, symbol, exchange, timeframe,
+        bool(indicators is not None or patterns is not None),
     )
 
     results: list[dict[str, Any]] = []
-    errors: list[str] = []
+    errors:  list[str] = []
 
     for i in range(1, count + 1):
         name = f"{base_name} #{i}"
@@ -537,18 +582,19 @@ async def _run_compare_strategies(
             fee=float(args.get("fee", 0.05)),
             leverage=float(args.get("leverage", 1.0)),
             slippage=float(args.get("slippage", 0.0)),
+            # ── v4: propagate dynamic signal config to each generated strategy ──
+            indicators=indicators,
+            patterns=patterns,
+            window_config=window_config,
         )
 
         try:
-            # Timeout protection: each individual strategy gen capped at
-            # _STRATEGY_GEN_TIMEOUT seconds to prevent a single slow run from
-            # blocking the entire compare operation.
             resp: CreateStrategyResponse = await asyncio.wait_for(
                 strategy_generator_service.create_strategy(db, req),
                 timeout=_STRATEGY_GEN_TIMEOUT,
             )
             results.append({
-                "rank": None,               # filled after sorting
+                "rank": None,
                 "strategy_id": resp.strategy_id,
                 "display_name": resp.display_name,
                 "timeframe": resp.timeframe,
@@ -565,13 +611,17 @@ async def _run_compare_strategies(
                 "max_consecutive_wins": resp.summary.max_consecutive_wins,
                 "max_consecutive_losses": resp.summary.max_consecutive_losses,
                 "risk_reward_ratio": round(req.take_profit / req.stop_loss, 2),
+                # v4: include provenance so the AI can report which signals ran
+                "indicators_used": resp.indicators_used,
+                "patterns_used": resp.patterns_used,
                 "message": resp.message,
             })
             logger.info(
                 "_run_compare_strategies | strategy %d/%d done | id=%s | "
-                "win_rate=%.1f%% | pnl=%.2f%%",
+                "win_rate=%.1f%% | pnl=%.2f%% | indicators=%s | patterns=%s",
                 i, count, resp.strategy_id,
                 resp.summary.win_rate, resp.summary.total_pnl_pct,
+                resp.indicators_used, resp.patterns_used,
             )
         except asyncio.TimeoutError:
             msg = f"Strategy '{name}' timed out after {_STRATEGY_GEN_TIMEOUT:.0f}s"
@@ -589,7 +639,6 @@ async def _run_compare_strategies(
     # Sort by win_rate DESC, then total_pnl_pct DESC
     results.sort(key=lambda r: (-r["win_rate"], -r["total_pnl_pct"]))
 
-    # Assign rank
     for rank, r in enumerate(results, start=1):
         r["rank"] = rank
 
@@ -605,7 +654,7 @@ async def _run_compare_strategies(
 
 
 # ===========================================================================
-# Tool dispatcher (v3: extended with create_strategy and compare_strategies)
+# Tool dispatcher (v3: extended with strategy tools; v4: dynamic signal args)
 # ===========================================================================
 
 async def _dispatch_tool(
@@ -616,9 +665,11 @@ async def _dispatch_tool(
     """
     Route a tool call to the correct backend service function.
 
-    v3 ADDITIONS (at the bottom, before the final raise):
-      create_strategy      → strategy_generator_service.create_strategy()
-      compare_strategies   → _run_compare_strategies() (defined above)
+    v4 ADDITIONS to v3:
+      create_strategy      – structural validation of dynamic signal args added
+                             before _build_create_strategy_request().
+      compare_strategies   – no change to dispatch; dynamic fields propagated
+                             inside _run_compare_strategies().
 
     All existing routing paths are UNCHANGED.
     """
@@ -718,13 +769,12 @@ async def _dispatch_tool(
         )
 
     # =======================================================================
-    # v3: STRATEGY GENERATOR TOOLS
+    # STRATEGY GENERATOR TOOLS
     # =======================================================================
 
     # ── Create / generate a single strategy ────────────────────────────────
     if tool_name == "create_strategy":
-        # Validate required fields before hitting the service layer so we get
-        # a clear error message from the AI rather than a Pydantic ValidationError.
+        # Validate required fields
         for required_field in ("name", "symbol", "exchange", "timeframe"):
             if not args.get(required_field):
                 raise HTTPException(
@@ -735,28 +785,26 @@ async def _dispatch_tool(
                     ),
                 )
 
+        # v4: structural validation of dynamic signal args before Pydantic sees them
+        _validate_dynamic_signal_args(args)
+
         req = _build_create_strategy_request(args)
 
         logger.info(
             "_dispatch_tool | create_strategy | name=%s | symbol=%s | "
-            "exchange=%s | timeframe=%s | tp=%.1f | sl=%.1f | leverage=%.1f",
+            "exchange=%s | timeframe=%s | tp=%.1f | sl=%.1f | leverage=%.1f "
+            "| dynamic=%s | indicators=%s | patterns=%s",
             req.name, req.symbol, req.exchange, req.timeframe,
             req.take_profit, req.stop_loss, req.leverage,
+            req.use_dynamic_signals,
+            req.indicators,
+            req.patterns,
         )
 
-        # strategy_generator_service.create_strategy() already:
-        #   - validates timeframe and exchange (raises HTTPException on failure)
-        #   - runs OHLCV load + resample + signals + backtest in asyncio.to_thread
-        #   - persists signal table, strategy registry, and backtest run
-        #   - returns CreateStrategyResponse with full ledger + summary
-        # We call it directly without wrapping to preserve all existing error
-        # handling.  HTTPException propagates naturally to _dispatch_tool's
-        # caller in process_chat().
         return await strategy_generator_service.create_strategy(db, req)
 
     # ── Compare N generated strategies ─────────────────────────────────────
     if tool_name == "compare_strategies":
-        # Validate required fields
         for required_field in ("symbol", "exchange", "timeframe"):
             if not args.get(required_field):
                 raise HTTPException(
@@ -774,10 +822,14 @@ async def _dispatch_tool(
                 detail=f"compare_strategies count must be 2–{_MAX_COMPARE_COUNT}. Got {count}.",
             )
 
+        # v4: structural validation of dynamic signal args for compare too
+        _validate_dynamic_signal_args(args)
+
         logger.info(
             "_dispatch_tool | compare_strategies | count=%d | symbol=%s | "
-            "exchange=%s | timeframe=%s",
+            "exchange=%s | timeframe=%s | dynamic=%s",
             count, args["symbol"], args["exchange"], args["timeframe"],
+            bool(args.get("indicators") is not None or args.get("patterns") is not None),
         )
 
         return await _run_compare_strategies(args, db)
@@ -789,7 +841,7 @@ async def _dispatch_tool(
 
 
 # ===========================================================================
-# Result serialisation helpers (extended in v3 for strategy generator types)
+# Result serialisation helpers (unchanged from v3)
 # ===========================================================================
 
 def _serialise_result(result: Any) -> dict[str, Any]:
@@ -806,14 +858,20 @@ def _serialise_result(result: Any) -> dict[str, Any]:
             ],
             "count": len(result),
         }
-    # v3: compare_strategies already returns a plain dict
     if isinstance(result, dict):
         return result
     return {"value": result}
 
 
 def _result_summary(tool_name: str, result: Any) -> str:
-    """Generate a short human-readable summary of a tool result."""
+    """
+    Generate a short human-readable summary of a tool result.
+
+    v4 CHANGES:
+    - create_strategy summary now includes indicators_used / patterns_used
+      counts so operators can see at a glance whether the dynamic or legacy
+      path ran.
+    """
     try:
         if tool_name == "get_strategies":
             return f"Found {result.total} strategies (page {result.page}/{result.pages})"
@@ -862,12 +920,19 @@ def _result_summary(tool_name: str, result: Any) -> str:
                 f"last close ${result.close:.4f}"
             )
 
-        # ── v3: strategy generator summaries ──────────────────────────────
+        # ── Strategy generator summaries ───────────────────────────────────
         if tool_name == "create_strategy":
-            # result is a CreateStrategyResponse (has .summary, .strategy_id)
             s = result.summary
+            # v4: include signal provenance in the summary
+            ind_count = len(result.indicators_used)
+            pat_count = len(result.patterns_used)
+            signal_info = (
+                f"{ind_count} indicator(s), {pat_count} pattern(s)"
+                if (ind_count or pat_count)
+                else "legacy randomised signals"
+            )
             return (
-                f"Strategy '{result.strategy_id}' created: "
+                f"Strategy '{result.strategy_id}' created ({signal_info}): "
                 f"{s.total_trades} trades, "
                 f"win rate {s.win_rate:.1f}%, "
                 f"PnL {s.total_pnl_pct:+.2f}%, "
@@ -875,12 +940,11 @@ def _result_summary(tool_name: str, result: Any) -> str:
             )
 
         if tool_name == "compare_strategies":
-            # result is the plain dict from _run_compare_strategies()
             generated = result.get("generated", 0)
             best_id = result.get("best_strategy_id", "N/A")
             best_wr = result.get("best_win_rate")
             best_pnl = result.get("best_pnl_pct")
-            best_wr_str = f"{best_wr:.1f}%" if best_wr is not None else "N/A"
+            best_wr_str  = f"{best_wr:.1f}%"  if best_wr  is not None else "N/A"
             best_pnl_str = f"{best_pnl:+.2f}%" if best_pnl is not None else "N/A"
             return (
                 f"Compared {generated} strategies; "
@@ -894,7 +958,7 @@ def _result_summary(tool_name: str, result: Any) -> str:
 
 
 # ===========================================================================
-# Main orchestration entry-point (UNCHANGED from v2 except import additions)
+# Main orchestration entry-point (UNCHANGED from v3)
 # ===========================================================================
 
 async def process_chat(
@@ -907,32 +971,18 @@ async def process_chat(
 
     Flow
     ----
-    1.  Retrieve or create session; both _SESSION_STORE and _HISTORY_STORE
-        are initialised if new.
-    2.  Append user turn to _SESSION_STORE (API context) and _HISTORY_STORE
-        (user-visible history).
-    3.  Call _call_groq_with_budget() which handles all token management
-        and retries transparently.
-    4.  If response is _FALLBACK_SENTINEL (graceful fallback after all retries
-        exhausted), return a friendly AIChatResponse immediately.
+    1.  Retrieve or create session.
+    2.  Append user turn to _SESSION_STORE (API context) and _HISTORY_STORE.
+    3.  Call _call_groq_with_budget() – handles all token management and retries.
+    4.  If response is _FALLBACK_SENTINEL, return friendly AIChatResponse.
     5.  If the model returns tool_calls, dispatch them, compress results,
         append to _SESSION_STORE, and loop (up to MAX_TOOL_ROUNDS).
     6.  When the model returns a plain text reply, append to both stores
         and return AIChatResponse.
-
-    KEY v3 CHANGES vs v2
-    ---------------------
-    - create_strategy and compare_strategies routed in _dispatch_tool().
-    - _result_summary() extended for new tool names.
-    - _serialise_result() extended for plain dict (compare_strategies result).
-    - SYSTEM_PROMPT updated with strategy generation routing rules.
-    - No changes to the orchestration loop itself.
     """
     sid = _get_or_create_session(session_id)
 
-    # Append user message to API context store
     _append_message(sid, {"role": "user", "content": user_message})
-    # Append to user-visible history store (text-only, never compressed)
     _append_to_history(sid, "user", user_message)
 
     logger.info(
@@ -944,7 +994,6 @@ async def process_chat(
     last_structured_data: Optional[dict[str, Any]] = None
     final_reply: str = ""
 
-    # ── Orchestration loop ──────────────────────────────────────────────────
     for round_num in range(MAX_TOOL_ROUNDS):
         logger.debug(
             "process_chat | session=%s | round=%d/%d",
@@ -953,17 +1002,12 @@ async def process_chat(
 
         current_messages = list(_SESSION_STORE.get(sid, []))
 
-        # ── Call Groq (token-aware, multi-retry, graceful fallback) ─────────
         response = await _call_groq_with_budget(
             session_id=sid,
             messages=current_messages,
             max_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
         )
 
-        # ── Handle graceful fallback sentinel ───────────────────────────────
-        # This is returned when all retries are exhausted.  We return a
-        # friendly message instead of crashing.  The session context has been
-        # soft-reset so the next user message will work normally.
         if response is _FALLBACK_SENTINEL:
             final_reply = _FALLBACK_REPLY
             _append_to_history(sid, "assistant", final_reply)
@@ -977,7 +1021,6 @@ async def process_chat(
         tool_calls = extract_tool_calls(response)
         text_reply = extract_text(response)
 
-        # ── No tool calls → model gave final text answer ────────────────────
         if not tool_calls:
             final_reply = text_reply or "I've completed the requested operations."
             _append_message(sid, {"role": "assistant", "content": final_reply})
@@ -988,11 +1031,8 @@ async def process_chat(
             )
             break
 
-        # ── Echo assistant message (with tool_calls) into API history ───────
         assistant_msg = build_assistant_tool_call_message(response)
         _append_message(sid, assistant_msg)
-        # Note: tool-call assistant turns are NOT added to _HISTORY_STORE
-        # (they are internal implementation detail, not user-facing text)
 
         logger.debug(
             "process_chat | session=%s | round=%d | tool_calls=%s",
@@ -1000,9 +1040,8 @@ async def process_chat(
             [tc["name"] for tc in tool_calls],
         )
 
-        # ── Dispatch each tool call ─────────────────────────────────────────
         for tc in tool_calls:
-            tool_name = tc["name"]
+            tool_name    = tc["name"]
             args: dict[str, Any] = tc.get("args") or {}
             tool_call_id = tc["id"]
 
@@ -1012,9 +1051,9 @@ async def process_chat(
             )
 
             try:
-                result = await _dispatch_tool(tool_name, args, db)
+                result     = await _dispatch_tool(tool_name, args, db)
                 serialised = _serialise_result(result)
-                summary = _result_summary(tool_name, result)
+                summary    = _result_summary(tool_name, result)
 
                 tools_executed.append(
                     ToolExecution(
@@ -1025,14 +1064,11 @@ async def process_chat(
                     )
                 )
 
-                # Full uncompressed result → UI via AIChatResponse.data
                 last_structured_data = serialised
 
-                # Compressed result → session history (saves ~60-90% tokens
-                # on backtest / sentiment / strategy-gen payloads)
-                compressed = compress_tool_result(tool_name, serialised)
+                compressed      = compress_tool_result(tool_name, serialised)
                 compressed_json = json.dumps(compressed, default=str)
-                original_json = json.dumps(serialised, default=str)
+                original_json   = json.dumps(serialised, default=str)
 
                 if len(compressed_json) < len(original_json):
                     savings = 100 * (1 - len(compressed_json) / len(original_json))
@@ -1103,7 +1139,6 @@ async def process_chat(
                 )
 
     else:
-        # MAX_TOOL_ROUNDS exhausted without a plain-text reply
         final_reply = (
             "I've gathered the requested data. Here's a summary: "
             + "; ".join(
@@ -1124,5 +1159,5 @@ async def process_chat(
         session_id=sid,
         reply=final_reply,
         tools_executed=tools_executed,
-        data=last_structured_data,   # Full uncompressed data for the UI
+        data=last_structured_data,
     )
