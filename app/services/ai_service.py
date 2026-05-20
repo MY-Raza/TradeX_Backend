@@ -685,8 +685,14 @@ def _dispatch_plan_strategy(args: dict[str, Any]) -> dict[str, Any]:
         )
 
         logger.info(
-            "_dispatch_plan_strategy | style=%s | indicators=%s | patterns=%s",
-            plan["strategy_type"], plan["indicators"], plan["patterns"],
+            "_dispatch_plan_strategy | style=%s | name=%s | indicators=%s | patterns=%s | "
+            "quality=%s | win_rate_est=%s",
+            plan["strategy_type"],
+            plan.get("strategy_name", "unnamed"),
+            plan["indicators"],
+            plan["patterns"],
+            plan.get("quality_assessment", {}).get("signal_quality", "?"),
+            plan.get("quality_assessment", {}).get("expected_win_rate", "?"),
         )
 
         # Return as plain dict (StrategyPlan is a TypedDict → already a dict)
@@ -1027,13 +1033,19 @@ def _result_summary(tool_name: str, result: Any) -> str:
         if tool_name == "plan_strategy":
             if result.get("fallback"):
                 return f"plan_strategy: fallback (planner error – {result.get('error', '?')})"
-            stype = result.get("strategy_type", "?")
-            inds  = result.get("indicators", [])
-            pats  = result.get("patterns", [])
+            stype  = result.get("strategy_type", "?")
+            inds   = result.get("indicators", [])
+            pats   = result.get("patterns", [])
+            sname  = result.get("strategy_name", "")
+            qa     = result.get("quality_assessment", {})
+            quality = qa.get("signal_quality", "?")
+            wr_est  = qa.get("expected_win_rate", "?")
+            name_str = f" | name='{sname}'" if sname else ""
             return (
-                f"plan_strategy: type={stype}, "
-                f"{len(inds)} indicator(s) selected: {', '.join(inds)}"
+                f"plan_strategy: type={stype}{name_str}, "
+                f"{len(inds)} indicator(s): {', '.join(inds)}"
                 + (f", {len(pats)} pattern(s)" if pats else "")
+                + f" | signal_quality={quality} | win_rate_est={wr_est}"
             )
 
     except Exception:
