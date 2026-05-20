@@ -652,7 +652,70 @@ async def _run_compare_strategies(
 
 
 # ===========================================================================
-# Tool dispatcher (v3: extended with strategy tools; v4: dynamic signal args)
+# v5: Intelligent strategy planner dispatch helper (NEW)
+# ===========================================================================
+
+def _dispatch_plan_strategy(args: dict[str, Any]) -> dict[str, Any]:
+    """
+    Dispatch a ``plan_strategy`` tool call to ``ai_strategy_planner.plan_strategy``.
+
+    This is a synchronous helper (the planner has no I/O), so we call it
+    directly without asyncio.to_thread.
+
+    Returns the StrategyPlan as a plain dict for JSON serialisation.
+
+    On any planner error we return a graceful fallback dict that tells the AI
+    to proceed with legacy random selection rather than failing hard.
+    """
+    try:
+        from app.services.ai_strategy_planner import plan_strategy
+
+        symbol       = str(args.get("symbol", "btc")).lower()
+        exchange     = str(args.get("exchange", "binance")).lower()
+        timeframe    = str(args.get("timeframe", "1h")).lower()
+        user_message = str(args.get("user_message", ""))
+        trading_style = args.get("trading_style")  # may be None
+
+        plan = plan_strategy(
+            symbol        = symbol,
+            exchange      = exchange,
+            timeframe     = timeframe,
+            user_message  = user_message,
+            trading_style = trading_style,
+        )
+
+        logger.info(
+            "_dispatch_plan_strategy | style=%s | indicators=%s | patterns=%s",
+            plan["strategy_type"], plan["indicators"], plan["patterns"],
+        )
+
+        # Return as plain dict (StrategyPlan is a TypedDict → already a dict)
+        return dict(plan)
+
+    except Exception as exc:
+        logger.warning(
+            "_dispatch_plan_strategy | planner error – returning fallback: %s", exc
+        )
+        # Graceful fallback: tell the AI to use legacy selection
+        return {
+            "strategy_type":     "unknown",
+            "indicators":        [],
+            "patterns":          [],
+            "window_config":     {},
+            "reasoning":         (
+                "Strategy planner encountered an error. "
+                "Proceeding with legacy indicator selection."
+            ),
+            "risk_profile":      "balanced",
+            "expected_behavior": "Standard backtest with randomised indicators.",
+            "fallback":          True,
+            "error":             str(exc),
+        }
+
+
+# ===========================================================================
+# Tool dispatcher (v3: extended with strategy tools; v4: dynamic signal args;
+#                  v5: plan_strategy added)
 # ===========================================================================
 
 async def _dispatch_tool(
@@ -832,6 +895,16 @@ async def _dispatch_tool(
 
         return await _run_compare_strategies(args, db)
 
+    # =======================================================================
+    # INTELLIGENT STRATEGY PLANNER  (v5: new tool)
+    # =======================================================================
+    # plan_strategy is a pure-Python, I/O-free planning call.
+    # It classifies user intent and returns a curated indicator/window plan.
+    # No DB access, no thread-pool needed – runs synchronously inline.
+    # =======================================================================
+    if tool_name == "plan_strategy":
+        return _dispatch_plan_strategy(args)
+
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail=f"Unknown tool '{tool_name}' requested by AI.",
@@ -948,6 +1021,19 @@ def _result_summary(tool_name: str, result: Any) -> str:
                 f"Compared {generated} strategies; "
                 f"best: {best_id} "
                 f"(win rate {best_wr_str}, PnL {best_pnl_str})"
+            )
+
+        # ── v5: Strategy planner summary ───────────────────────────────────
+        if tool_name == "plan_strategy":
+            if result.get("fallback"):
+                return f"plan_strategy: fallback (planner error – {result.get('error', '?')})"
+            stype = result.get("strategy_type", "?")
+            inds  = result.get("indicators", [])
+            pats  = result.get("patterns", [])
+            return (
+                f"plan_strategy: type={stype}, "
+                f"{len(inds)} indicator(s) selected: {', '.join(inds)}"
+                + (f", {len(pats)} pattern(s)" if pats else "")
             )
 
     except Exception:

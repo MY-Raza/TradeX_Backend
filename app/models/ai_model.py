@@ -47,6 +47,22 @@ DYNAMIC SIGNAL ARCHITECTURE UPDATE (v4)
 - SYSTEM_PROMPT rules 8–12 updated to teach the model when and how to use
   the new fields.
 - No existing tool, helper function, or field has been removed.
+
+INTELLIGENT STRATEGY PLANNING UPDATE (v5)
+------------------------------------------
+- Added ``plan_strategy`` tool – a new lightweight planning step that
+  classifies user intent (scalping / swing / trend / etc.) and returns an
+  intelligent indicator + window_config recommendation BEFORE create_strategy
+  is called.  This enables the AI to generate high win-rate strategies for
+  prompts like "best BTC strategy on Binance" without randomly selecting
+  indicators.
+- SYSTEM_PROMPT rule 14 teaches the model WHEN to call plan_strategy vs
+  when to call create_strategy directly.
+- The plan_strategy result feeds directly into the create_strategy call via
+  the indicators / patterns / window_config fields.
+- ALL existing behavior (rules 1-13, all tools, all paths) is UNCHANGED.
+- Backward compatibility: the new tool is purely additive; omitting it
+  falls through to the existing legacy random selection path.
 """
 
 from __future__ import annotations
@@ -504,6 +520,83 @@ TRADEX_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+
+    # =======================================================================
+    # INTELLIGENT STRATEGY PLANNER TOOL  (v5: new)
+    # =======================================================================
+    # WHY THIS TOOL:
+    # When a user asks for "best BTC strategy" or "high win-rate scalping
+    # strategy", the AI previously had two bad options:
+    #   a) Omit indicators → legacy random selection (low quality)
+    #   b) Guess indicators → unvalidated, potentially contradictory combinations
+    #
+    # plan_strategy bridges this gap.  It classifies intent and returns a
+    # curated, registry-validated indicator set WITH tuned windows.  The AI
+    # then passes those fields directly into create_strategy.
+    #
+    # FLOW for intelligent strategy requests:
+    #   1. User: "best BTC scalping strategy on Binance"
+    #   2. AI calls plan_strategy → gets indicators + patterns + window_config
+    #   3. AI calls create_strategy with those fields
+    #   4. AI presents reasoning to user
+    #
+    # FLOW for explicit indicator requests (UNCHANGED):
+    #   1. User: "use RSI and MACD"
+    #   2. AI calls create_strategy directly with indicators=["RSI","MACD"]
+    #   3. plan_strategy is NOT called
+    # =======================================================================
+    {
+        "type": "function",
+        "function": {
+            "name": "plan_strategy",
+            "description": (
+                "Intelligently select optimal indicators, candlestick patterns, and "
+                "window parameters for a high win-rate strategy based on user intent. "
+                "Call ONLY when the user asks for a 'best', 'high win-rate', "
+                "'profitable', 'optimized', or style-based strategy (scalping, swing, "
+                "trend, breakout, momentum, volatility) WITHOUT explicitly naming "
+                "indicators. "
+                "Do NOT call when the user names specific indicators – use "
+                "create_strategy directly in that case. "
+                "Returns indicators, patterns, window_config, and reasoning to pass "
+                "into create_strategy or compare_strategies."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {
+                        "type": "string",
+                        "description": "Coin key, e.g. 'btc', 'eth', 'sol'.",
+                    },
+                    "exchange": {
+                        "type": "string",
+                        "description": "'binance' | 'bybit' | 'kraken' | 'metatrader5'.",
+                    },
+                    "timeframe": {
+                        "type": "string",
+                        "description": "'1h' | '15m' | '5m'.",
+                    },
+                    "trading_style": {
+                        "type": "string",
+                        "description": (
+                            "Optional explicit style override: "
+                            "'scalping' | 'swing' | 'trend_following' | "
+                            "'mean_reversion' | 'breakout' | 'momentum' | 'volatility'. "
+                            "Omit to auto-detect from user_message."
+                        ),
+                    },
+                    "user_message": {
+                        "type": "string",
+                        "description": (
+                            "The user's original message verbatim – used for "
+                            "intent detection when trading_style is not supplied."
+                        ),
+                    },
+                },
+                "required": ["symbol", "exchange", "timeframe", "user_message"],
+            },
+        },
+    },
 ]
 
 
@@ -555,7 +648,19 @@ SYSTEM_PROMPT: str = (
     "'MACD fast=8 slow=21'), populate window_config with the indicator name as key "
     "and parameters as a nested object, e.g. "
     "{\"RSI\": {\"period\": 21}, \"MACD\": {\"fastperiod\": 8, \"slowperiod\": 21, \"signalperiod\": 9}}. "
-    "Only include window_config entries for indicators the user explicitly customises."
+    "Only include window_config entries for indicators the user explicitly customises.\n"
+    # ── Intelligent strategy planning rules (v5 addition) ────────────────
+    "14. When the user asks for 'best', 'high win-rate', 'profitable', 'optimized', "
+    "'scalping', 'swing', 'trend', 'breakout', 'momentum', or 'volatility' strategy "
+    "WITHOUT naming specific indicators: FIRST call plan_strategy to get an intelligent "
+    "indicator selection, THEN call create_strategy (or compare_strategies) with the "
+    "indicators, patterns, and window_config from the plan. "
+    "Present BOTH plan reasoning AND backtest results. "
+    "Never call plan_strategy when the user explicitly names indicators.\n"
+    "15. plan_strategy returns: strategy_type, indicators, patterns, window_config, "
+    "reasoning, risk_profile, expected_behavior. "
+    "Forward indicators/patterns/window_config directly to create_strategy. "
+    "If plan_strategy fails, call create_strategy without indicators (legacy path)."
 )
 
 

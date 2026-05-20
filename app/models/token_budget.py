@@ -238,6 +238,12 @@ def make_ultra_compact_tool_summary(tool_name: str, content_json: str) -> str:
                 else f"compare_strategies: generated={data.get('generated','?')}"
             )
 
+        # ── v5: Planner ──────────────────────────────────────────────────
+        if tool_name == "plan_strategy":
+            inds = data.get("indicators", [])
+            stype = data.get("strategy_type", "?")
+            return f"plan_strategy: type={stype}, indicators={inds}"
+
     except Exception:
         pass
 
