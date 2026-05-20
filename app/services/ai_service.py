@@ -610,7 +610,7 @@ async def _dispatch_tool(
             req.patterns,
         )
 
-        return await strategy_generator_service.create_strategy(db, req)
+        return await strategy_generator_service.create_strategy(db, req, dry_run=True)
 
     if tool_name == "compare_strategies":
         for required_field in ("symbol", "exchange", "timeframe"):
@@ -753,8 +753,15 @@ async def _run_full_optimization(
     v7 REPLACEMENT for ``_maybe_retry_strategy``.
 
     Runs the full multi-candidate optimization pipeline when a strategy
-    result is poor or mediocre.  Only the winning candidate is kept;
-    all others are discarded without DB persistence.
+    result is poor or mediocre.
+
+    DB SAVE GUARANTEE
+    -----------------
+    Exactly ONE strategy is saved to the database per optimization run:
+    - Generation 0 (the initial result) is evaluated with dry_run=True.
+    - All N optimizer candidates are also evaluated with dry_run=True.
+    - Only the best-scoring candidate is re-run with dry_run=False at the end.
+    - No _opt1 / _opt2 / _optN entries ever reach the database.
 
     Optimization dimensions:
     - Indicator set (add / remove / swap)
@@ -762,35 +769,6 @@ async def _run_full_optimization(
     - Window / period parameters (perturb per indicator)
     - TP / SL (grid search over risk-reward ratios)
     - Strategy-type-aware mutation biasing
-
-    The DB save happens inside ``strategy_generator_service.create_strategy``
-    on every call.  This is intentional: we rely on the service's internal
-    deduplication / overwrite logic.  The "best" strategy overwrites any
-    inferior candidates that were generated earlier under the same name.
-
-    IMPORTANT: If your strategy_generator_service does NOT support overwriting
-    (i.e. it throws a unique-constraint error on duplicate names), you should
-    append a generation suffix to the name during optimization candidates and
-    only use the final name for the winner.  The logic below handles this via
-    the ``_opt_name`` helper.
-
-    Parameters
-    ----------
-    result : CreateStrategyResponse
-        Initial strategy result (generation 0 – already evaluated).
-    serialised : dict
-        Serialised form of result for return value assembly.
-    summary : str
-        Human-readable summary of the initial result.
-    args : dict
-        Original create_strategy args.
-    db : AsyncSession
-    strategy_type : str
-        Strategy type from planner (biases mutation operator).
-
-    Returns
-    -------
-    (best_result, best_serialised, best_summary, best_args)
     """
     try:
         from app.services.ai_strategy_optimizer import (
@@ -807,15 +785,26 @@ async def _run_full_optimization(
 
     initial_score = score_candidate(result)
 
-    # Skip optimization when the initial strategy is already excellent
+    # Skip optimization when the initial strategy is already excellent.
+    # We still need to do the final DB save for this candidate.
     if is_acceptable(result) and initial_score >= _OPTIMIZATION_TRIGGER_SCORE:
         logger.info(
             "_run_full_optimization | initial result acceptable "
-            "(score=%.2f, wr=%.1f%%) – skipping optimization",
+            "(score=%.2f, wr=%.1f%%) – skipping optimization, saving directly",
             initial_score,
             getattr(getattr(result, "summary", None), "win_rate", 0.0),
         )
-        return result, serialised, summary, args
+        # Perform the one and only DB save for this winner.
+        final_req = _build_create_strategy_request({**args, "name": original_name})
+        try:
+            saved_result = await asyncio.wait_for(
+                strategy_generator_service.create_strategy(db, final_req, dry_run=False),
+                timeout=_STRATEGY_GEN_TIMEOUT,
+            )
+            return saved_result, _serialise_result(saved_result), _result_summary("create_strategy", saved_result), args
+        except Exception as exc:
+            logger.warning("_run_full_optimization | direct save failed: %s – returning in-memory result", exc)
+            return result, serialised, summary, args
 
     logger.info(
         "_run_full_optimization | initial score=%.2f – triggering optimization | "
@@ -833,19 +822,17 @@ async def _run_full_optimization(
 
     async def _candidate_create_fn(db_session: Any, req: Any) -> Any:
         opt_candidate_count[0] += 1
-        # Use a unique name for each non-final candidate to avoid DB conflicts
-        # The winner will be re-saved under the original name at the end.
-        import copy as _copy
-        candidate_req = _copy.copy(req)
-        # Note: if CreateStrategyRequest is immutable/frozen, use model_copy(update=...)
-        # Adjust the line below to match your Pydantic version:
+        # Each candidate is evaluated with dry_run=True: full backtest happens
+        # but NOTHING is written to the database (no signal table, no
+        # strategy_registry row, no backtest_runs entry).
+        # The winner is re-saved under the original name below with dry_run=False.
         try:
             candidate_req = req.model_copy(update={"name": _opt_name(original_name, opt_candidate_count[0])})
         except AttributeError:
             # Pydantic v1
             candidate_req = req.copy(update={"name": _opt_name(original_name, opt_candidate_count[0])})
         return await asyncio.wait_for(
-            strategy_generator_service.create_strategy(db_session, candidate_req),
+            strategy_generator_service.create_strategy(db_session, candidate_req, dry_run=True),
             timeout=90.0,
         )
 
@@ -867,28 +854,32 @@ async def _run_full_optimization(
         best_result = result
         best_args   = args
 
-    # Re-save the BEST candidate under the ORIGINAL name so the DB entry is clean
-    if best_result is not result:
-        try:
-            final_req = _build_create_strategy_request({**best_args, "name": original_name})
-            final_result = await asyncio.wait_for(
-                strategy_generator_service.create_strategy(db, final_req),
-                timeout=_STRATEGY_GEN_TIMEOUT,
-            )
-            best_result = final_result
-            best_args["name"] = original_name
-            logger.info(
-                "_run_full_optimization | winner re-saved under original name '%s' | "
-                "win_rate=%.1f%% | pnl=%.2f%%",
-                original_name,
-                getattr(getattr(best_result, "summary", None), "win_rate", 0.0),
-                getattr(getattr(best_result, "summary", None), "total_pnl_pct", 0.0),
-            )
-        except Exception as exc:
-            logger.warning(
-                "_run_full_optimization | failed to re-save winner under original name: %s",
-                exc,
-            )
+    # Re-save the BEST candidate under the ORIGINAL name.
+    # This is the ONLY database write in the entire optimization pipeline.
+    # All candidate evaluations above used dry_run=True (no DB writes).
+    # Whether or not the winner differs from generation 0, we always
+    # perform exactly one final save here.
+    try:
+        final_req = _build_create_strategy_request({**best_args, "name": original_name})
+        final_result = await asyncio.wait_for(
+            strategy_generator_service.create_strategy(db, final_req, dry_run=False),
+            timeout=_STRATEGY_GEN_TIMEOUT,
+        )
+        best_result = final_result
+        best_args["name"] = original_name
+        logger.info(
+            "_run_full_optimization | winner saved to DB under original name '%s' | "
+            "win_rate=%.1f%% | pnl=%.2f%%",
+            original_name,
+            getattr(getattr(best_result, "summary", None), "win_rate", 0.0),
+            getattr(getattr(best_result, "summary", None), "total_pnl_pct", 0.0),
+        )
+    except Exception as exc:
+        logger.warning(
+            "_run_full_optimization | failed to save winner under original name: %s – "
+            "returning in-memory best result without DB persistence",
+            exc,
+        )
 
     best_serialised = _serialise_result(best_result)
     best_summary    = _result_summary("create_strategy", best_result)

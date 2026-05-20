@@ -112,7 +112,7 @@ def _streaks(wins: list[bool]) -> tuple[int, int]:
 # Synchronous heavy lifting – runs in asyncio.to_thread
 # ===========================================================================
 
-def _generate_and_run_sync(req: CreateStrategyRequest) -> dict:
+def _generate_and_run_sync(req: CreateStrategyRequest, dry_run: bool = False) -> dict:
     """
     Pure-Python, synchronous work that runs in a thread-pool worker:
 
@@ -245,13 +245,15 @@ def _generate_and_run_sync(req: CreateStrategyRequest) -> dict:
     strategy_id = generate_strategy_id(symbol, flags_for_id, timeframe=timeframe)
 
     # ── 6. Save signals to DB ────────────────────────────────────────────
-    save_df_to_db(
-        df=signals,
-        schema="strategy_signals",
-        table_name=strategy_id,
-        time_column="datetime",
-        is_timeseries=True,
-    )
+    # Skipped for dry_run candidates – no DB writes during optimization.
+    if not dry_run:
+        save_df_to_db(
+            df=signals,
+            schema="strategy_signals",
+            table_name=strategy_id,
+            time_column="datetime",
+            is_timeseries=True,
+        )
 
     # ── 7. Run BackTest on 1m price data ─────────────────────────────────
     # Strip tz from signals["datetime"] so it matches the tz-naive df_1m.
@@ -279,17 +281,19 @@ def _generate_and_run_sync(req: CreateStrategyRequest) -> dict:
         )
 
     # ── 8. Save strategy metadata ────────────────────────────────────────
-    _persist_strategy_metadata(
-        req=req,
-        symbol=symbol,
-        timeframe=timeframe,
-        active_indicators=active_indicators,
-        active_patterns=active_patterns,
-        windows_dict=windows_dict,
-        flags_for_id=flags_for_id,
-        total_pnl_pct=total_pnl_pct,
-        save_df_to_db=save_df_to_db,
-    )
+    # Skipped for dry_run candidates – no DB writes during optimization.
+    if not dry_run:
+        _persist_strategy_metadata(
+            req=req,
+            symbol=symbol,
+            timeframe=timeframe,
+            active_indicators=active_indicators,
+            active_patterns=active_patterns,
+            windows_dict=windows_dict,
+            flags_for_id=flags_for_id,
+            total_pnl_pct=total_pnl_pct,
+            save_df_to_db=save_df_to_db,
+        )
 
     return {
         "strategy_id":       strategy_id,
@@ -626,17 +630,26 @@ def _build_response(
 async def create_strategy(
     db: AsyncSession,
     req: CreateStrategyRequest,
+    dry_run: bool = False,
 ) -> CreateStrategyResponse:
     """
     Full pipeline – validate, generate, backtest, persist ledger, return.
 
-    This is the sole public function called by the router.  Its signature and
-    HTTP error handling contract are **unchanged**.
+    Parameters
+    ----------
+    db : AsyncSession
+    req : CreateStrategyRequest
+    dry_run : bool
+        When True the strategy is generated and backtested in memory but
+        **nothing is written to the database** (no signal table, no
+        strategy_registry row, no backtest_runs entry).  Used by the
+        optimization pipeline to evaluate candidate strategies without
+        polluting the database with intermediate results.  Only the final
+        winning candidate is saved by calling this function with
+        ``dry_run=False`` (the default).
 
-    The only behavioural change is that when ``req.use_dynamic_signals`` is
-    True, the heavy sync work calls ``run_custom_signals_with_voting`` instead
-    of the legacy randomized combiner.  All async DB operations (ledger
-    persistence, stats update) remain identical.
+    This is the sole public function called by the router.  Its signature and
+    HTTP error handling contract are **unchanged** when dry_run=False.
     """
 
     # ── Fast validation (no I/O) ─────────────────────────────────────────
@@ -677,7 +690,7 @@ async def create_strategy(
 
     # ── Heavy sync work in thread-pool ───────────────────────────────────
     try:
-        result = await asyncio.to_thread(_generate_and_run_sync, req)
+        result = await asyncio.to_thread(_generate_and_run_sync, req, dry_run)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -692,6 +705,19 @@ async def create_strategy(
             "traceback": traceback.format_exc(),
         },
         )
+
+    # ── dry_run: skip ALL database writes ────────────────────────────────
+    # When dry_run=True (used by the optimization pipeline during candidate
+    # evaluation) we return the full response with stats intact, but we never
+    # write signal tables, strategy_registry rows, or backtest_runs entries.
+    # The DB save happens exactly once: for the winning candidate only.
+    if dry_run:
+        import logging as _logging
+        _logging.getLogger("tradex.strategy_generator").debug(
+            "create_strategy | dry_run=True | skipping DB persistence for '%s'",
+            req.name,
+        )
+        return _build_response(result, req, run_table_name=None)
 
     # ── Persist ledger to backtest_runs (identical to POST /backtest/run) ─
     df_ledger:    pd.DataFrame = result["df_ledger"]
