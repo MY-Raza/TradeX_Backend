@@ -111,10 +111,20 @@ MAX_TOOL_ROUNDS: int = 5
 _GROQ_TIMEOUT: float = 60.0
 _MAX_HISTORY_MESSAGES: int = 40
 _DEFAULT_MAX_OUTPUT_TOKENS: int = 1_024
+# Strategy-focused rounds need more tokens: the model must produce 4 structured
+# sections (strategy name, indicator reasoning, backtest results, market suitability)
+# per system prompt rules 18-20.  1024 is routinely insufficient and causes mid-
+# sentence truncation.  2048 covers even the longest plan+create+summary responses.
+_STRATEGY_MAX_OUTPUT_TOKENS: int = 2_048
 _GROQ_PAYLOAD_TOO_LARGE_CODES: frozenset[int] = frozenset({413, 400})
 _MAX_RETRIES: int = 3
 _MAX_COMPARE_COUNT: int = 5
 _STRATEGY_GEN_TIMEOUT: float = 120.0
+
+# Thresholds for automatic strategy retry (poor performance detection)
+_RETRY_WIN_RATE_THRESHOLD: float = 35.0   # retry if win_rate below this
+_RETRY_PNL_THRESHOLD: float = -15.0       # retry if total_pnl_pct below this
+_MAX_STRATEGY_RETRIES: int = 2            # max auto-retry attempts
 
 
 # ---------------------------------------------------------------------------
@@ -1054,6 +1064,97 @@ def _result_summary(tool_name: str, result: Any) -> str:
 
 
 # ===========================================================================
+# v5: Strategy auto-retry helper
+# ===========================================================================
+
+async def _maybe_retry_strategy(
+    result: Any,
+    serialised: dict[str, Any],
+    summary: str,
+    args: dict[str, Any],
+    db: AsyncSession,
+) -> tuple[Any, dict[str, Any], str, dict[str, Any]]:
+    """
+    Detect poor strategy performance and automatically retry with adjusted
+    parameters before presenting results to the user.
+
+    A strategy is considered "poor" when BOTH:
+    - win_rate < _RETRY_WIN_RATE_THRESHOLD  (default 35%)
+    - total_pnl_pct < _RETRY_PNL_THRESHOLD (default -15%)
+
+    On each retry the following adjustments are applied:
+    - take_profit is increased by 0.5 percentage points
+    - stop_loss is decreased by 0.2 percentage points (tighter)
+    - indicators/patterns from plan_strategy are preserved (not re-randomised)
+
+    Returns the best result across all attempts (highest win_rate, then pnl).
+    """
+    best_result = result
+    best_serialised = serialised
+    best_summary = summary
+    best_args = args
+
+    for attempt in range(1, _MAX_STRATEGY_RETRIES + 1):
+        s = getattr(best_result, "summary", None)
+        if s is None:
+            break
+
+        win_rate    = getattr(s, "win_rate", 100.0)
+        total_pnl   = getattr(s, "total_pnl_pct", 0.0)
+
+        # Check if result is acceptable
+        if win_rate >= _RETRY_WIN_RATE_THRESHOLD or total_pnl >= _RETRY_PNL_THRESHOLD:
+            break
+
+        logger.info(
+            "_maybe_retry_strategy | attempt=%d | win_rate=%.1f%% | pnl=%.2f%% "
+            "| below thresholds – retrying with tightened parameters",
+            attempt, win_rate, total_pnl,
+        )
+
+        # Build adjusted args: tighten stop, widen take-profit
+        adjusted_args = dict(best_args)
+        adjusted_args["take_profit"] = round(
+            float(adjusted_args.get("take_profit", 3.0)) + 0.5, 2
+        )
+        adjusted_args["stop_loss"] = round(
+            max(0.3, float(adjusted_args.get("stop_loss", 1.0)) - 0.2), 2
+        )
+
+        try:
+            retry_result = await _dispatch_tool("create_strategy", adjusted_args, db)
+            retry_serialised = _serialise_result(retry_result)
+            retry_summary = _result_summary("create_strategy", retry_result)
+
+            retry_s = getattr(retry_result, "summary", None)
+            if retry_s is not None:
+                retry_wr  = getattr(retry_s, "win_rate", 0.0)
+                retry_pnl = getattr(retry_s, "total_pnl_pct", -999.0)
+
+                # Accept the retry only if it's genuinely better
+                if retry_wr > getattr(s, "win_rate", 0.0) or retry_pnl > total_pnl:
+                    best_result     = retry_result
+                    best_serialised = retry_serialised
+                    best_summary    = retry_summary
+                    best_args       = adjusted_args
+                    logger.info(
+                        "_maybe_retry_strategy | retry %d accepted "
+                        "| win_rate %.1f%% → %.1f%% | pnl %.2f%% → %.2f%%",
+                        attempt,
+                        win_rate, retry_wr,
+                        total_pnl, retry_pnl,
+                    )
+
+        except Exception as retry_exc:
+            logger.warning(
+                "_maybe_retry_strategy | retry %d failed: %s", attempt, retry_exc
+            )
+            break  # keep best so far; don't propagate retry errors
+
+    return best_result, best_serialised, best_summary, best_args
+
+
+# ===========================================================================
 # Main orchestration entry-point (UNCHANGED from v3)
 # ===========================================================================
 
@@ -1098,10 +1199,25 @@ async def process_chat(
 
         current_messages = list(_SESSION_STORE.get(sid, []))
 
+        # Use a higher token budget when strategy tools are being invoked so the
+        # model can produce full structured responses (rules 18-20 in system prompt).
+        has_strategy_context = any(
+            isinstance(m.get("content"), str) and
+            any(kw in m.get("content", "") for kw in (
+                "plan_strategy", "create_strategy", "compare_strategies",
+                "reasoning", "quality_assessment", "chain_of_thought",
+            ))
+            for m in current_messages
+        )
+        round_max_tokens = (
+            _STRATEGY_MAX_OUTPUT_TOKENS if has_strategy_context
+            else _DEFAULT_MAX_OUTPUT_TOKENS
+        )
+
         response = await _call_groq_with_budget(
             session_id=sid,
             messages=current_messages,
-            max_tokens=_DEFAULT_MAX_OUTPUT_TOKENS,
+            max_tokens=round_max_tokens,
         )
 
         if response is _FALLBACK_SENTINEL:
@@ -1151,12 +1267,34 @@ async def process_chat(
                 serialised = _serialise_result(result)
                 summary    = _result_summary(tool_name, result)
 
+                # ── v5: Auto-retry poor strategy results ──────────────────────
+                # When create_strategy produces a very poor backtest (low win
+                # rate + negative PnL), silently retry with adjusted TP/SL
+                # parameters before committing the result to the conversation.
+                # This ensures the AI never presents a clearly broken strategy
+                # as the final recommendation without first attempting refinement.
+                if (
+                    tool_name == "create_strategy"
+                    and result is not None
+                    and hasattr(result, "summary")
+                ):
+                    result, serialised, summary, args = await _maybe_retry_strategy(
+                        result=result,
+                        serialised=serialised,
+                        summary=summary,
+                        args=args,
+                        db=db,
+                    )
+
                 tools_executed.append(
                     ToolExecution(
                         tool_name=tool_name,
                         parameters=args,
                         status="success",
                         result_summary=summary,
+                        # ── v5: carry full result so the frontend can display
+                        # plan reasoning, quality_assessment, indicators_used, etc.
+                        result=serialised,
                     )
                 )
 

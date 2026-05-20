@@ -6,6 +6,16 @@ Endpoints served
 POST /ai/chat      → AIChatResponse
 GET  /ai/history   → list[ChatMessage]
 DELETE /ai/history → AIDeleteHistoryResponse
+
+CHANGE LOG
+----------
+v5 (reasoning fix):
+- ``ToolExecution`` gains a ``result`` field (``Optional[dict[str, Any]]``) that
+  carries the full serialised tool output back to the frontend.  This is the
+  root-cause fix for reasoning / plan data never appearing in the UI: previously
+  the plan dict was discarded after being compressed for Groq, and the frontend
+  had no way to access it.
+- ``result`` defaults to ``None`` so all existing callers are backward-compatible.
 """
 
 from __future__ import annotations
@@ -38,7 +48,7 @@ class ToolExecution(BaseModel):
     )
     parameters: dict[str, Any] = Field(
         default_factory=dict,
-        description="Arguments passed to the service function",
+        description="Arguments passed to the service function (the INPUT, not the output)",
     )
     status: Literal["success", "error"] = "success"
     error: Optional[str] = Field(
@@ -48,6 +58,19 @@ class ToolExecution(BaseModel):
     result_summary: Optional[str] = Field(
         None,
         description="Short human-readable description of what was returned",
+    )
+    # ── v5 ADDITION ──────────────────────────────────────────────────────────
+    result: Optional[dict[str, Any]] = Field(
+        None,
+        description=(
+            "Full serialised output of the tool call. "
+            "Populated for all successful tool calls. "
+            "For plan_strategy this contains the complete StrategyPlan "
+            "(reasoning, quality_assessment, chain_of_thought, indicators, …). "
+            "For create_strategy this contains the full CreateStrategyResponse "
+            "(indicators_used, patterns_used, windows_used, summary, …). "
+            "Null on error or when the result was not serialisable."
+        ),
     )
 
 
@@ -87,7 +110,10 @@ class AIChatResponse(BaseModel):
     )
     tools_executed: list[ToolExecution] = Field(
         default_factory=list,
-        description="Ordered list of backend service calls the AI made",
+        description=(
+            "Ordered list of backend service calls the AI made. "
+            "Each entry now carries 'result' with the full tool output."
+        ),
     )
     data: Optional[dict[str, Any]] = Field(
         None,

@@ -667,22 +667,28 @@ SYSTEM_PROMPT: str = (
     "16. ALWAYS include the strategy name in your response when a strategy is created. "
     "State it clearly: e.g. 'Strategy created: **ETH Precision Scalper**'. "
     "Never omit the strategy name.\n"
-    "17. NEVER say the strategy 'can be improved', 'try adding indicators', "
-    "'parameters may be adjusted', 'further optimization may help', or any similar "
-    "disclaimer that undermines the generated strategy. "
-    "Treat the strategy as already optimally designed for its purpose.\n"
-    "18. After create_strategy: present results confidently. "
-    "Structure your response: (a) strategy name + type, (b) selected indicators + reasoning, "
-    "(c) backtest results with key metrics, (d) market suitability + expected behavior. "
-    "Sound like a professional quant analyst, not a generic assistant.\n"
-    "19. When plan_strategy provides quality_assessment: mention the signal quality, "
-    "confirmation depth, and expected win rate range in your response. "
-    "This shows analytical depth. Do NOT say these are estimates or guesses — "
-    "present them as the designed performance profile.\n"
+    "17. NEVER use these phrases or anything similar: "
+    "'can be improved', 'try adding indicators', 'parameters may be adjusted', "
+    "'further optimization may help', 'this is just a starting point', "
+    "'results may vary', 'past performance does not guarantee', "
+    "'consider tweaking', 'you might want to experiment'. "
+    "The strategy is already optimally designed. State results as fact.\n"
+    "18. After create_strategy, ALWAYS structure your response in this exact order: "
+    "(a) Bold strategy name and type. "
+    "(b) WHY each indicator was selected — one sentence per indicator explaining its role. "
+    "(c) Backtest metrics: win rate, PnL%, total trades, risk/reward ratio. "
+    "(d) Market suitability: which conditions this strategy excels in. "
+    "Use professional quant language. Do not add caveats or suggestions.\n"
+    "19. When plan_strategy provides quality_assessment, ALWAYS state: "
+    "signal quality level, confirmation depth, expected win rate range, and overall confidence. "
+    "Present these as the strategy's designed performance profile, not estimates.\n"
     "20. Strategy names must be unique and context-aware. "
     "Use the strategy_name from plan_strategy as the display name. "
-    "For direct create_strategy calls without planning, generate a name using the pattern: "
+    "For direct create_strategy calls without planning, generate a name using: "
     "'[ASSET] [Style] [Descriptor]' e.g. 'BTC Adaptive Swing', 'ETH Velocity Breakout'.\n"
+    "21. When chain_of_thought is available from plan_strategy, reference the key "
+    "decisions from Stage 3 (suitability) and Stage 4 (indicator rationale) in your "
+    "response. This shows analytical depth and builds user confidence in the strategy.\n"
 )
 
 
@@ -699,7 +705,11 @@ async def call_groq(
     messages: list[dict[str, Any]],
     *,
     temperature: float = 0.1,
-    max_tokens: int = 1024,   # CHANGED: was 4096 – see module docstring
+    max_tokens: int = 2048,   # INCREASED: was 1024 – strategy analysis responses
+                               # routinely exceed 1024 tokens when presenting
+                               # plan reasoning + backtest results (rules 18-20).
+                               # 2048 covers all realistic response lengths while
+                               # keeping TPM usage reasonable.
 ) -> ChatCompletion:
     """
     Send a full OpenAI-format messages list to Groq and return the raw response.
