@@ -2,7 +2,7 @@
 TradeX – AI Orchestration Service  (v7 – Full Optimization Pipeline)
 ======================================================================
 
-WHAT CHANGED vs v6 / original ai_service.py
+
 ---------------------------------------------
 
 1.  ``_maybe_retry_strategy`` REPLACED by ``_run_full_optimization``
